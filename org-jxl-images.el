@@ -16,7 +16,8 @@
 ;; License along with this file.  If not, see
 ;; <https://www.gnu.org/licenses/>.
 
-;; Author: Daniel Nagy
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; Author: Daniel Nagy <danielnagy@posteo.de>
 ;; Version: 0.1.0
 ;; Keywords: multimedia, org
 ;; Package-Requires: ((emacs "29.1") (org "9.8"))
@@ -66,11 +67,13 @@
   :group 'org
   :prefix "org-jxl-")
 
+;; NIX-EMACS-PROGRAM: org-jxl-djxl-program libjxl djxl
 (defcustom org-jxl-djxl-program "djxl"
   "Path to the djxl executable for decoding JPEG XL to PNG."
   :type 'string
   :group 'org-jxl)
 
+;; NIX-EMACS-PROGRAM: org-jxl-cjxl-program libjxl cjxl
 (defcustom org-jxl-cjxl-program "cjxl"
   "Path to the cjxl executable for encoding images to JPEG XL."
   :type 'string
@@ -175,7 +178,8 @@ oldest entries are evicted past `org-jxl-decode-cache-max'."
         png-data)))
 
 (defun org-jxl--decode-and-render (start end base64-str)
-  "Decode BASE64-STR with djxl and place an image overlay from START to END.
+  "Place an image overlay from START to END for BASE64-STR.
+The data is decoded with djxl.
 The overlay joins `org-link-preview-overlays' and carries the
 `org-image-overlay' property, so Org's own preview machinery hides
 and shows JXL blocks together with ordinary inline images — see
