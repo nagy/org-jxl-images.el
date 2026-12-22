@@ -91,6 +91,9 @@ directory for less time."
 (defvar-local org-jxl--overlays nil
   "List of image overlays from `org-jxl-inline-mode'.")
 
+(defvar-local org-jxl--block-ranges nil
+  "List of markers (BEG . END) covering JXL block contents.")
+
 (defvar-local org-jxl--decode-cache nil
   "Alist mapping JXL block base64 contents to decoded PNG data.
 Reused across refreshes so unchanged blocks are not decoded again with
@@ -121,6 +124,13 @@ Org's preview bookkeeping free of dead overlays."
     (setq org-link-preview-overlays (delq ov org-link-preview-overlays))
     (delete-overlay ov))
   (setq org-jxl--overlays nil))
+
+(defun org-jxl--clear-block-ranges ()
+  "Release markers tracking JXL block contents in the current buffer."
+  (dolist (range org-jxl--block-ranges)
+    (set-marker (car range) nil)
+    (set-marker (cdr range) nil))
+  (setq org-jxl--block-ranges nil))
 
 (defun org-jxl--run-djxl (base64-str)
   "Decode BASE64-STR with djxl and return PNG data, or nil on error.
@@ -243,6 +253,7 @@ blocks — the refresh advice runs on every link preview pass."
   (interactive)
   (when (derived-mode-p 'org-mode)
     (org-jxl--delete-overlays)
+    (org-jxl--clear-block-ranges)
     (when (org-jxl--block-marker-present-p)
       (org-element-map (org-element-parse-buffer) 'special-block
                        (lambda (block)
@@ -251,27 +262,49 @@ blocks — the refresh advice runs on every link preview pass."
                                  (contents-end (org-element-property :contents-end block)))
                              ;; Overlay only the contents: the #+BEGIN_JXL/#+END_JXL
                              ;; markers stay visible and editable around the image.
-                             (when contents-begin
+                             (when (and contents-begin contents-end)
+                               (push (cons (copy-marker contents-begin)
+                                           (copy-marker contents-end))
+                                     org-jxl--block-ranges)
                                (org-jxl--decode-and-render
                                 contents-begin contents-end
                                 (buffer-substring-no-properties
                                  contents-begin contents-end))))))))))
 
+(defun org-jxl--block-range-overlap-p (beg end)
+  "Return non-nil if change BEG..END overlaps a JXL block."
+  (cl-some (lambda (range)
+             (let ((block-beg (marker-position (car range)))
+                   (block-end (marker-position (cdr range))))
+               (and block-beg block-end
+                    (<= block-beg end)
+                    (>= block-end beg))))
+           org-jxl--block-ranges))
+
+(defun org-jxl--marker-near-p (beg end)
+  "Return non-nil if a JXL block marker line is near BEG..END."
+  (let ((case-fold-search t))
+    (cl-some (lambda (pos)
+               (save-excursion
+                 (goto-char pos)
+                 (beginning-of-line)
+                 (cl-some (lambda (offset)
+                            (save-excursion
+                              (forward-line offset)
+                              (looking-at "^[ \t]*#\\+\\(?:begin\\|end\\)_jxl\\b")))
+                          '(-1 0 1))))
+             (list beg end))))
+
 (defvar org-jxl-inline-mode)
 
 (defun org-jxl--after-change (beg end _len)
   "Re-render JXL overlays when the text around BEG..END changed.
-Refreshes when the change sits inside a JXL block, or when it
-overlaps a live overlay — the latter catches marker deletions,
-which leave an overlay behind but no block to re-detect."
+Refreshes when the change overlaps a JXL block or sits near a
+block marker.  Unrelated edits, including in buffers without JXL
+blocks, avoid `org-element-at-point'."
   (when (and org-jxl-inline-mode
-             (or (org-jxl--find-image-pos beg)
-                 (org-jxl--find-image-pos end)
-                 (cl-some (lambda (ov)
-                            (and (overlay-buffer ov)
-                                 (<= (overlay-start ov) end)
-                                 (>= (overlay-end ov) beg)))
-                          org-jxl--overlays)))
+             (or (org-jxl--block-range-overlap-p beg end)
+                 (org-jxl--marker-near-p beg end)))
     (org-jxl-refresh-images)))
 
 
@@ -323,6 +356,7 @@ e.g. `cjxl image.png - | base64 -w0 | wl-copy', and run
         (add-hook 'change-major-mode-hook #'org-jxl--change-major-mode nil t)
         (add-hook 'after-change-functions #'org-jxl--after-change nil t))
     (org-jxl--delete-overlays)
+    (org-jxl--clear-block-ranges)
     (setq org-jxl--decode-cache nil)
     (remove-hook 'after-change-functions #'org-jxl--after-change t)
     (remove-hook 'change-major-mode-hook #'org-jxl--change-major-mode t)))

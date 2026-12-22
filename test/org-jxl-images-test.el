@@ -383,6 +383,59 @@
                      (org-element-property :contents-end el))))))
     (kill-buffer buf)))
 
+(ert-deftest org-jxl-unrelated-edit-skips-refresh ()
+  "Editing text outside a JXL block does not refresh or parse."
+  (let ((block (format "#+BEGIN_JXL\n%s\n#+END_JXL\n"
+                       org-jxl-test--valid-jxl-b64)))
+    (let ((buf (org-jxl-test--with-org-buffer
+                (concat "before\n\n" block "\nafter\n"))))
+      (with-current-buffer buf
+        (org-jxl-inline-mode 1)
+        (let ((orig-refresh (symbol-function 'org-jxl-refresh-images))
+              (orig-at-point (symbol-function 'org-element-at-point))
+              (refreshes 0)
+              (parses 0))
+          (cl-letf (((symbol-function 'org-jxl-refresh-images)
+                     (lambda (&rest args)
+                       (cl-incf refreshes)
+                       (apply orig-refresh args)))
+                    ((symbol-function 'org-element-at-point)
+                     (lambda (&rest args)
+                       (cl-incf parses)
+                       (apply orig-at-point args))))
+            (goto-char (point-min))
+            (insert "more prose ")
+            (should (= 0 refreshes))
+            (should (= 0 parses))
+            (should (= 1 (length org-jxl--overlays))))))
+      (kill-buffer buf))))
+
+(ert-deftest org-jxl-no-block-edit-skips-parse ()
+  "Typing in a buffer without JXL blocks does not parse elements."
+  (let ((buf (org-jxl-test--with-org-buffer "just prose\n")))
+    (with-current-buffer buf
+      (org-jxl-inline-mode 1)
+      (let ((orig-at-point (symbol-function 'org-element-at-point))
+            (parses 0))
+        (cl-letf (((symbol-function 'org-element-at-point)
+                   (lambda (&rest args)
+                     (cl-incf parses)
+                     (apply orig-at-point args))))
+          (goto-char (point-max))
+          (insert "more prose ")
+          (should (= 0 parses)))))
+    (kill-buffer buf)))
+
+(ert-deftest org-jxl-insert-block-renders-on-change ()
+  "Inserting a complete JXL block triggers rendering via after-change."
+  (let ((buf (org-jxl-test--with-org-buffer "")))
+    (with-current-buffer buf
+      (org-jxl-inline-mode 1)
+      (insert (format "#+BEGIN_JXL\n%s\n#+END_JXL\n"
+                      org-jxl-test--valid-jxl-b64))
+      (should (= 1 (length org-jxl--overlays))))
+    (kill-buffer buf)))
+
 (ert-deftest org-jxl-marker-deletion-clears-overlay ()
   "Deleting the markers drops the orphaned overlay."
   (let ((buf (org-jxl-test--with-org-buffer
