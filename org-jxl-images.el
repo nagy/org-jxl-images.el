@@ -92,7 +92,10 @@ directory for less time."
   "List of image overlays from `org-jxl-inline-mode'.")
 
 (defvar-local org-jxl--block-ranges nil
-  "List of markers (BEG . END) covering JXL block contents.")
+  "List of markers (BEG . END) covering full JXL blocks.")
+
+(defvar-local org-jxl--hidden-ranges nil
+  "List of markers (BEG . END) covering JXL blocks with hidden previews.")
 
 (defvar-local org-jxl--decode-cache nil
   "Alist mapping JXL block base64 contents to decoded PNG data.
@@ -126,11 +129,18 @@ Org's preview bookkeeping free of dead overlays."
   (setq org-jxl--overlays nil))
 
 (defun org-jxl--clear-block-ranges ()
-  "Release markers tracking JXL block contents in the current buffer."
+  "Release markers tracking JXL blocks in the current buffer."
   (dolist (range org-jxl--block-ranges)
     (set-marker (car range) nil)
     (set-marker (cdr range) nil))
   (setq org-jxl--block-ranges nil))
+
+(defun org-jxl--clear-hidden-ranges ()
+  "Release markers tracking hidden JXL blocks in the current buffer."
+  (dolist (range org-jxl--hidden-ranges)
+    (set-marker (car range) nil)
+    (set-marker (cdr range) nil))
+  (setq org-jxl--hidden-ranges nil))
 
 (defun org-jxl--run-djxl (base64-str)
   "Decode BASE64-STR with djxl and return PNG data, or nil on error.
@@ -254,78 +264,125 @@ blocks — the refresh advice runs on every link preview pass."
   (when (derived-mode-p 'org-mode)
     (org-jxl--delete-overlays)
     (org-jxl--clear-block-ranges)
-    (when (org-jxl--block-marker-present-p)
-      (org-element-map (org-element-parse-buffer) 'special-block
-                       (lambda (block)
-                         (when (string-equal (downcase (org-element-property :type block)) "jxl")
-                           (let ((contents-begin (org-element-property :contents-begin block))
-                                 (contents-end (org-element-property :contents-end block)))
-                             ;; Overlay only the contents: the #+BEGIN_JXL/#+END_JXL
-                             ;; markers stay visible and editable around the image.
-                             (when (and contents-begin contents-end)
-                               (push (cons (copy-marker contents-begin)
-                                           (copy-marker contents-end))
+    (let (new-hidden)
+      (when (org-jxl--block-marker-present-p)
+        (org-element-map (org-element-parse-buffer) 'special-block
+                         (lambda (block)
+                           (when (string-equal (downcase (org-element-property :type block)) "jxl")
+                             (let ((block-begin (org-element-property :begin block))
+                                   (block-end (org-element-property :end block))
+                                   (contents-begin (org-element-property :contents-begin block))
+                                   (contents-end (org-element-property :contents-end block)))
+                               (push (cons (copy-marker block-begin)
+                                           (copy-marker block-end))
                                      org-jxl--block-ranges)
-                               (org-jxl--decode-and-render
-                                contents-begin contents-end
-                                (buffer-substring-no-properties
-                                 contents-begin contents-end))))))))))
+                               (if (org-jxl--ranges-overlap-p org-jxl--hidden-ranges
+                                                              block-begin block-end
+                                                              t)
+                                   (push (cons (copy-marker block-begin)
+                                               (copy-marker block-end))
+                                         new-hidden)
+                                 ;; Overlay only the contents: the markers stay
+                                 ;; visible and editable around the image.
+                                 (when (and contents-begin contents-end)
+                                   (org-jxl--decode-and-render
+                                    contents-begin contents-end
+                                    (buffer-substring-no-properties
+                                     contents-begin contents-end)))))))))
+      (org-jxl--clear-hidden-ranges)
+      (setq org-jxl--hidden-ranges new-hidden))))
+
+(defun org-jxl--ranges-overlap-p (ranges beg end &optional strict)
+  "Return non-nil if a marker range in RANGES overlaps BEG..END.
+When STRICT is non-nil, touching endpoints do not count as overlap."
+  (cl-some (lambda (range)
+             (let ((range-beg (marker-position (car range)))
+                   (range-end (marker-position (cdr range))))
+               (and range-beg range-end
+                    (if strict
+                        (and (< range-beg end)
+                             (> range-end beg))
+                      (and (<= range-beg end)
+                           (>= range-end beg))))))
+           ranges))
 
 (defun org-jxl--block-range-overlap-p (beg end)
   "Return non-nil if change BEG..END overlaps a JXL block."
-  (cl-some (lambda (range)
-             (let ((block-beg (marker-position (car range)))
-                   (block-end (marker-position (cdr range))))
-               (and block-beg block-end
-                    (<= block-beg end)
-                    (>= block-end beg))))
-           org-jxl--block-ranges))
+  (org-jxl--ranges-overlap-p org-jxl--block-ranges beg end))
 
-(defun org-jxl--marker-near-p (beg end)
-  "Return non-nil if a JXL block marker line is near BEG..END."
-  (let ((case-fold-search t))
-    (cl-some (lambda (pos)
-               (save-excursion
-                 (goto-char pos)
-                 (beginning-of-line)
-                 (cl-some (lambda (offset)
-                            (save-excursion
-                              (forward-line offset)
-                              (looking-at "^[ \t]*#\\+\\(?:begin\\|end\\)_jxl\\b")))
-                          '(-1 0 1))))
-             (list beg end))))
+(defun org-jxl--marker-in-change-p (beg end)
+  "Return non-nil if BEG..END touches a JXL marker line."
+  (save-excursion
+    (goto-char beg)
+    (beginning-of-line)
+    (let ((from (point))
+          (case-fold-search t))
+      (goto-char end)
+      (end-of-line)
+      (save-restriction
+        (narrow-to-region from (point))
+        (goto-char from)
+        (re-search-forward "^[ \t]*#\\+\\(?:begin\\|end\\)_jxl\\b" nil t)))))
 
 (defvar org-jxl-inline-mode)
 
 (defun org-jxl--after-change (beg end _len)
   "Re-render JXL overlays when the text around BEG..END changed.
-Refreshes when the change overlaps a JXL block or sits near a
-block marker.  Unrelated edits, including in buffers without JXL
+Refreshes when the change overlaps a JXL block or touches a block
+marker line.  Unrelated edits, including in buffers without JXL
 blocks, avoid `org-element-at-point'."
   (when (and org-jxl-inline-mode
              (or (org-jxl--block-range-overlap-p beg end)
-                 (org-jxl--marker-near-p beg end)))
+                 (org-jxl--marker-in-change-p beg end)))
     (org-jxl-refresh-images)))
 
 
 ;;; Org link preview integration
 
-(defun org-jxl--after-link-preview (&rest _)
+(defun org-jxl--after-link-preview (&optional _include _refresh beg end)
   "Render JXL blocks after `org-link-preview-region' has run.
 This is the show path for both `org-link-preview' and the compat
-`org-toggle-inline-images', which delegates to it.  Guarded on the
+`org-toggle-inline-images', which delegates to it.  BEG..END limits
+which hidden blocks become visible again.  Guarded on the
 buffer-local mode, so buffers without `org-jxl-inline-mode' are
-left untouched.  The hide path needs no advice: JXL overlays are
-registered in `org-link-preview-overlays', so
-`org-link-preview-clear' deletes them like ordinary previews
-without re-decoding."
+left untouched."
   (when org-jxl-inline-mode
+    (let ((beg (or beg (point-min)))
+          (end (or end (point-max))))
+      (org-jxl--unhide-ranges beg end))
     (org-jxl-refresh-images)))
+
+(defun org-jxl--unhide-ranges (beg end)
+  "Drop hidden markers overlapping BEG..END."
+  (let (kept)
+    (dolist (range org-jxl--hidden-ranges)
+      (if (org-jxl--ranges-overlap-p (list range) beg end t)
+          (progn
+            (set-marker (car range) nil)
+            (set-marker (cdr range) nil))
+        (push range kept)))
+    (setq org-jxl--hidden-ranges kept)))
+
+(defun org-jxl--after-link-preview-clear (&optional beg end)
+  "Record JXL blocks hidden by `org-link-preview-clear' in BEG..END."
+  (when org-jxl-inline-mode
+    (let ((beg (or beg (point-min)))
+          (end (or end (point-max))))
+      (dolist (range org-jxl--block-ranges)
+        (when (org-jxl--ranges-overlap-p (list range) beg end t)
+          (let ((range-beg (marker-position (car range)))
+                (range-end (marker-position (cdr range))))
+            (push (cons (copy-marker range-beg)
+                        (copy-marker range-end))
+                  org-jxl--hidden-ranges)))))
+    (setq org-jxl--overlays
+          (cl-remove-if-not #'overlay-buffer org-jxl--overlays))))
 
 ;; Installed once at load time, not per mode toggle: per-mode
 ;; installation meant any buffer disabling the mode removed the advice
 ;; for every other buffer, and left toggling broken with the mode off.
 (advice-add 'org-link-preview-region :after #'org-jxl--after-link-preview)
+(advice-add 'org-link-preview-clear :after #'org-jxl--after-link-preview-clear)
 
 
 ;;; Minor mode
@@ -352,11 +409,13 @@ e.g. `cjxl image.png - | base64 -w0 | wl-copy', and run
   :keymap nil
   (if org-jxl-inline-mode
       (progn
+        (org-jxl--clear-hidden-ranges)
         (org-jxl-refresh-images)
         (add-hook 'change-major-mode-hook #'org-jxl--change-major-mode nil t)
         (add-hook 'after-change-functions #'org-jxl--after-change nil t))
     (org-jxl--delete-overlays)
     (org-jxl--clear-block-ranges)
+    (org-jxl--clear-hidden-ranges)
     (setq org-jxl--decode-cache nil)
     (remove-hook 'after-change-functions #'org-jxl--after-change t)
     (remove-hook 'change-major-mode-hook #'org-jxl--change-major-mode t)))
@@ -370,14 +429,16 @@ e.g. `cjxl image.png - | base64 -w0 | wl-copy', and run
 The current top entry of the kill ring is wrapped in
 #+BEGIN_JXL ... #+END_JXL."
   (interactive)
-  (let ((b64 (current-kill 0)))
-    (if (and (stringp b64)
-             (> (length b64) 10)
-             (not (string-match-p "[^A-Za-z0-9+/=]" b64)))
+  (let* ((b64 (current-kill 0))
+         (clean (and (stringp b64)
+                     (replace-regexp-in-string "[ \t\n\r]+" "" b64))))
+    (if (and clean
+             (> (length clean) 10)
+             (not (string-match-p "[^A-Za-z0-9+/=]" clean)))
         (progn
-          (insert "#+BEGIN_JXL\n")
-          (insert b64)
-          (insert "\n#+END_JXL\n")
+          (unless (bolp)
+            (insert "\n"))
+          (insert "#+BEGIN_JXL\n" clean "\n#+END_JXL\n")
           (when org-jxl-inline-mode
             (org-jxl-refresh-images)))
       (user-error "Kill ring does not contain valid base64 data"))))
@@ -395,21 +456,24 @@ temporary file is deleted shortly after."
     (unless start
       (user-error "No JXL image at point"))
     (let* ((block (org-element-at-point start))
-           (base64-str (buffer-substring-no-properties
-                        (org-element-property :contents-begin block)
-                        (org-element-property :contents-end block)))
-           (png-data (org-jxl--decode-to-png base64-str)))
-      (unless png-data
-        (user-error "Failed to decode JXL image at point"))
-      (let ((tmp (make-temp-file "org-jxl-view-" nil ".png")))
-        (unwind-protect
-            (progn
-              (with-temp-buffer
-                (set-buffer-multibyte nil)
-                (insert png-data)
-                (write-region (point-min) (point-max) tmp nil 'silent))
-              (browse-url-of-file tmp))
-          (org-jxl--temp-file-cleanup tmp))))))
+           (contents-begin (org-element-property :contents-begin block))
+           (contents-end (org-element-property :contents-end block)))
+      (unless (and contents-begin contents-end)
+        (user-error "JXL block is empty"))
+      (let* ((base64-str (buffer-substring-no-properties
+                          contents-begin contents-end))
+             (png-data (org-jxl--decode-to-png base64-str)))
+        (unless png-data
+          (user-error "Failed to decode JXL image at point"))
+        (let ((tmp (make-temp-file "org-jxl-view-" nil ".png")))
+          (unwind-protect
+              (progn
+                (with-temp-buffer
+                  (set-buffer-multibyte nil)
+                  (insert png-data)
+                  (write-region (point-min) (point-max) tmp nil 'silent))
+                (browse-url-of-file tmp))
+            (org-jxl--temp-file-cleanup tmp)))))))
 
 (provide 'org-jxl-images)
 ;;; org-jxl-images.el ends here

@@ -219,10 +219,38 @@
   (let ((buf (org-jxl-test--with-org-buffer "")))
     (with-current-buffer buf
       (dolist (bad (list "dGVzdC1kYXRh-"          ; trailing dash
-                         "not base64!!"           ; punctuation
-                         "aGVsbG8 gd29ybGQ="))   ; embedded space
+                         "not base64!!"))         ; punctuation
         (kill-new bad)
         (should-error (org-jxl-insert-base64))))
+    (kill-buffer buf)))
+
+(ert-deftest org-jxl-insert-base64-strips-whitespace ()
+  "`org-jxl-insert-base64' accepts base64 wrapped in whitespace."
+  (let ((buf (org-jxl-test--with-org-buffer ""))
+        (wrapped (concat (substring org-jxl-test--valid-jxl-b64 0 20)
+                         "\n "
+                         (substring org-jxl-test--valid-jxl-b64 20))))
+    (with-current-buffer buf
+      (kill-new wrapped)
+      (org-jxl-insert-base64)
+      (should (string-match-p
+               (regexp-quote org-jxl-test--valid-jxl-b64)
+               (buffer-string))))
+    (kill-buffer buf)))
+
+(ert-deftest org-jxl-insert-base64-mid-line-produces-block ()
+  "`org-jxl-insert-base64' starts the block on its own line."
+  (let ((buf (org-jxl-test--with-org-buffer "hello world")))
+    (with-current-buffer buf
+      (goto-char 3)
+      (kill-new org-jxl-test--valid-jxl-b64)
+      (org-jxl-insert-base64)
+      (should (string-prefix-p "he\n#+BEGIN_JXL\n" (buffer-string)))
+      (let ((types (org-element-map (org-element-parse-buffer)
+                                       'special-block
+                                     (lambda (block)
+                                       (org-element-property :type block)))))
+        (should (equal types '("JXL")))))
     (kill-buffer buf)))
 
 
@@ -339,6 +367,15 @@
       (should-error (org-jxl-open-external) :type 'user-error))
     (kill-buffer buf)))
 
+(ert-deftest org-jxl-open-external-empty-block-signals-user-error ()
+  "An empty JXL block signals a user error instead of a type error."
+  (let ((buf (org-jxl-test--with-org-buffer
+              "#+BEGIN_JXL\n#+END_JXL\n")))
+    (with-current-buffer buf
+      (goto-char (point-min))
+      (should-error (org-jxl-open-external) :type 'user-error))
+    (kill-buffer buf)))
+
 
 ;;; Overlay scoping
 
@@ -449,6 +486,33 @@
                                      (forward-line 1) (point)))
       (should-not org-jxl--overlays))
     (kill-buffer buf)))
+
+(ert-deftest org-jxl-marker-character-edit-clears-overlay ()
+  "Breaking a single marker character drops the overlay."
+  (dolist (marker '("#+BEGIN_JXL" "#+END_JXL"))
+    (let ((buf (org-jxl-test--with-org-buffer
+                (format "#+BEGIN_JXL\n%s\n#+END_JXL\ntrailing\n"
+                        org-jxl-test--valid-jxl-b64))))
+      (with-current-buffer buf
+        (org-jxl-inline-mode 1)
+        (should (= 1 (cl-count-if #'overlay-buffer org-jxl--overlays)))
+        (goto-char (point-min))
+        (search-forward marker)
+        (backward-char 1)
+        (delete-char 1)
+        (should-not (cl-some #'overlay-buffer org-jxl--overlays))
+        (should-not org-jxl--block-ranges))
+      (kill-buffer buf))))
+
+(ert-deftest org-jxl-insert-block-inside-larger-edit-renders ()
+  "A block inserted as part of a larger edit is rendered."
+  (let ((buf (org-jxl-test--with-org-buffer "")))
+    (with-current-buffer buf
+      (org-jxl-inline-mode 1)
+      (insert (format "alpha\nbeta\ngamma\n#+BEGIN_JXL\n%s\n#+END_JXL\ndelta\nepsilon\n"
+                      org-jxl-test--valid-jxl-b64))
+      (should (= 1 (length org-jxl--overlays))))
+    (kill-buffer buf)))
 ;;; Org link preview integration
 
 (ert-deftest org-jxl-overlay-registered-with-link-preview ()
@@ -556,6 +620,43 @@
       ;; Disabling afterwards must not resurrect anything.
       (org-jxl-inline-mode -1)
       (should-not org-link-preview-overlays))
+    (kill-buffer buf)))
+
+(ert-deftest org-jxl-hidden-previews-stay-hidden-on-edit ()
+  "Editing a hidden block does not re-show its preview."
+  (let ((buf (org-jxl-test--with-org-buffer
+              (format "#+BEGIN_JXL\n%s\n#+END_JXL\n"
+                      org-jxl-test--valid-jxl-b64))))
+    (with-current-buffer buf
+      (org-jxl-inline-mode 1)
+      (org-toggle-inline-images)
+      (should-not (cl-some #'overlay-buffer org-jxl--overlays))
+      (goto-char (save-excursion (goto-char (point-min))
+                                 (forward-line 1)
+                                 (point)))
+      (insert "\n")
+      (should-not (cl-some #'overlay-buffer org-jxl--overlays))
+      (org-toggle-inline-images)
+      (should (= 1 (cl-count-if #'overlay-buffer org-jxl--overlays))))
+    (kill-buffer buf)))
+
+(ert-deftest org-jxl-region-preview-keeps-outside-block-hidden ()
+  "Region-scoped preview does not unhide blocks outside the region."
+  (let* ((block (format "#+BEGIN_JXL\n%s\n#+END_JXL\n"
+                        org-jxl-test--valid-jxl-b64))
+         (buf (org-jxl-test--with-org-buffer (concat block "\n" block))))
+    (with-current-buffer buf
+      (org-jxl-inline-mode 1)
+      (should (= 2 (cl-count-if #'overlay-buffer org-jxl--overlays)))
+      (org-link-preview-clear)
+      (should-not (cl-some #'overlay-buffer org-jxl--overlays))
+      (let ((beg (point-min))
+            (end (save-excursion
+                   (goto-char (point-min))
+                   (search-forward "#+END_JXL")
+                   (line-end-position))))
+        (org-link-preview-region nil t beg end))
+      (should (= 1 (cl-count-if #'overlay-buffer org-jxl--overlays))))
     (kill-buffer buf)))
 
 
